@@ -1,0 +1,19 @@
+cat > .gitignore <<'EOF'
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Outputs
+output/
+output_test/
+pdfs/
+reports/
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+EOF
