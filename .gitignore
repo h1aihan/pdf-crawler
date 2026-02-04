@@ -17,3 +17,17 @@ reports/
 # Logs
 *.log
 EOF
+#zip
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+*.bz2
+*.xz
+*.wim
+*.iso
+*.img
+*.vhd
+*.vhdx
+*.vmdk

@@ -14,205 +14,196 @@ Because Supermicro does not publish a complete public index of all PDFs, the res
 
 ---
 
-## Approach / Algorithm (High Level)
+## Scripts
 
-### 1) Sitemap Discovery
+| Script | Purpose |
+|--------|---------|
+| `scrape_pdfs.py` | General PDF scraper - discovers all PDFs via sitemaps and crawling |
+| `scrape_datasheets.py` | Focused datasheet scraper - handles HTML datasheet pages |
 
-The pipeline begins with sitemap discovery to obtain a broad initial set of URLs:
+---
+
+## Datasheet-Specific Scraper (`scrape_datasheets.py`)
+
+A focused scraper for downloading **product datasheets** specifically. This addresses the issue that many datasheets are served from HTML "datasheet pages" (e.g., `/en/products/system/datasheet/sys-521ge-tnrt`) rather than direct PDF links.
+
+### Key Features
+
+**1. Focused Discovery**
+- Seeds from product category pages (GPU Systems, A+ Servers, Motherboards, Storage, etc.)
+- Regex patterns to identify product model names (SYS-, AS-, X13, H12, etc.)
+- Constructs datasheet page URLs from discovered model names
+
+**2. Datasheet Page Handling**
+- Detects HTML datasheet pages vs direct PDF links
+- Extracts PDF download links from HTML pages using multiple patterns:
+  - Direct `<a href="*.pdf">` links
+  - Download buttons and data attributes
+  - Embedded viewers (iframe/embed/object)
+  - onclick handlers and API endpoints
+  - Regex fallback for PDF URLs in raw HTML
+
+**3. Adaptive Anti-Bot Measures** (ported from `scrape_pdfs.py`)
+- **Global 403 rate tracking** across all workers
+- **Per-worker circuit breaker** with exponential backoff
+- **Adaptive delays** based on success/failure history:
+  - Doing well (5+ success streak, <5% 403 rate): 1-2.5s delays
+  - Normal pace: 2-4s delays
+  - After 403s: 5-15s delays
+  - Circuit breaker (5+ consecutive 403s): 30s pause
+- **Browser-like headers**: User-Agent rotation, Sec-Ch-Ua, proper Referer chains
+- **Session warm-up**: Visits homepage first to establish cookies
+
+**4. Fast Resume with Completion Tracking**
+- `completed_urls.txt` tracks successfully downloaded URLs
+- On `--resume`, completed URLs are filtered out **before** starting (instant skip)
+- No need to check file existence for each URL
+
+### Usage
+
+```bash
+# Full crawl + download
+python scrape_datasheets.py --output ./output_datasheets
+
+# Resume interrupted run
+python scrape_datasheets.py --output ./output_datasheets --resume
+
+# Download-only (skip crawl, use discovered URLs)
+python scrape_datasheets.py --output ./output_datasheets --download-only --resume
+```
+
+### Output Structure
+
+```
+output_datasheets/
+├── pdfs/                    # Downloaded datasheet PDFs
+├── crawl_state/
+│   ├── visited_urls.txt     # Crawled pages
+│   ├── discovered_datasheets.txt  # Found datasheet URLs + source
+│   └── completed_urls.txt   # Successfully downloaded URLs
+└── reports/
+    ├── datasheet_inventory.csv
+    ├── product_type_counts.csv
+    └── summary.txt
+```
+
+### Potential Upgrade: curl_cffi
+
+If 403 blocks persist, consider switching from `cloudscraper` to `curl_cffi` which mimics browser TLS fingerprints:
+
+```bash
+pip install curl_cffi
+```
+
+```python
+from curl_cffi import requests
+session = requests.Session(impersonate="chrome120")
+```
+
+This bypasses TLS/JA3 fingerprint detection which is often the root cause of persistent 403s.
+
+---
+
+## General PDF Scraper (`scrape_pdfs.py`)
+
+### Approach / Algorithm
+
+#### 1) Sitemap Discovery
 
 - Fetch `robots.txt` and extract any `Sitemap:` entries
-- Also try common sitemap paths (e.g. `/sitemap.xml`, `/sitemap_index.xml`)
+- Try common sitemap paths (e.g. `/sitemap.xml`, `/sitemap_index.xml`)
 - Traverse sitemap indexes recursively (bounded by `--max-sitemaps`)
-- Collect all same-domain URLs, and immediately add any obvious PDF URLs (e.g. `.pdf` in path) to the PDF candidate set
+- Collect all same-domain URLs; add obvious PDF URLs to candidate set
 
-This step helps discover deep pages and documents that may not be easily reached through navigation.
+#### 2) Full Concurrent Crawl
 
----
+- **Seeds**: base URL, sitemap page, HTML URLs from sitemaps, known PDF-heavy sections
+- **BFS-like expansion** with `(url, depth)` and depth/page caps
+- **ThreadPoolExecutor + Queue**: workers fetch pages, extract links/PDFs, enqueue new links
+- **Domain restriction**, URL normalization, crawl-trap heuristics
 
-### 2) Evolution: From Targeted Crawl to Full Concurrent Crawl
+#### 3) PDF Link Extraction
 
-#### Previous: Targeted, Hub-First Crawl (Removed)
+- BeautifulSoup over common URL attributes (`href`, `src`, `data-href`, etc.)
+- Regex over raw HTML for embedded `.pdf` URLs
 
-The **original strategy** was a **targeted, hub-first crawl** to keep the crawl bounded and to prioritize high-yield areas:
+#### 4) Anti-Bot Measures
 
-- **Curated hub entry points**: white papers, case studies, resources/downloads, solutions, product sections
-- **Breadth-first** from those hubs with strict domain restriction and URL normalization
-- **Allow-list filtering** (`should_follow_targeted`) so the crawler stayed within high-yield regions
-- **Separate cap** (`--targeted-max-pages`) for the targeted phase
+- Circuit breaker for 403s (per worker) with exponential backoff
+- Adaptive global throttling based on 403 rate
+- Response-time based delays
+- Browser-like headers and referer chains
+- Homepage warm-up
 
-The goal was to maximize PDF yield while avoiding a site-wide “crawl the whole internet inside a domain” run. **Targeted crawl logic and related flags (e.g. `--targeted-max-pages`, `should_follow_targeted`) have since been removed.**
+#### 5) Resume and Crash Recovery
 
-#### Current: Full Concurrent Crawl
+- `--resume-crawl`: load state from `crawl_state/` directory
+- Periodic checkpoints every 500 pages
+- Signal handlers for graceful shutdown
 
-The crawler now uses a **full, domain-wide concurrent crawl**:
+### Usage
 
-- **Seeds**: base URL, sitemap page (`/en/about/sitemap`), HTML URLs from sitemaps, and known PDF-heavy sections (manuals, quickrefs, white_paper, CaseStudies, solutions, products, support/resources, etc.)
-- **BFS-like expansion** with `(url, depth)` and a `max_depth` guard; `max_pages` caps total HTML pages
-- **ThreadPoolExecutor + Queue**: multiple workers share a single queue of `(url, depth)`; each worker fetches pages, extracts links and PDFs, and enqueues new HTML links
-- **Domain restriction**, URL normalization, crawl-trap heuristics, and HTML-like filtering so the crawler stays on `supermicro.com` and follows only relevant links
+```bash
+# Basic run
+python scrape_pdfs.py --output ./output --resume
 
-This design aims for broader coverage and works together with **resume** and **anti-Akamai** measures (see below) when 403s or crashes occur.
-
----
-
-### 3) PDF Link Extraction
-
-For each visited HTML page:
-
-- Extract links and collect clear PDF URLs (e.g. `.pdf` in path)
-- Collect HTML-like links for continued crawling (within depth and domain)
-- Use **BeautifulSoup** over common URL attributes (`href`, `src`, `data-href`, etc.) and **regex** over the raw HTML for embedded `.pdf` URLs
-
----
-
-### 4) Akamai Issues and How They Were Addressed
-
-Supermicro (and similar large sites) often sit behind **Akamai** or similar CDNs, which led to 403s, connection exhaustion, and crawler/terminal crashes. Below is what we ran into and what was implemented to cope.
-
-#### What Went Wrong
-
-- **403 Forbidden**
-  - During both the **crawl** (HTML pages) and the **download** phase (PDF URLs).
-  - **Late blocking**: the crawl could run fine for a long time, then 403s would ramp up as Akamai’s behavioral/volume detection kicked in.
-- **Connection pool exhaustion**
-  - Too many concurrent connections (e.g. many workers × large `pool_maxsize`) and **hanging** connections (slow or stuck responses, 502s, timeouts) led to `HTTPSConnectionPool: Max retries exceeded` and similar errors.
-- **Crashes / terminal kills**
-  - OOM, “too many open files,” or closing the terminal could stop the run without a clean shutdown, losing in-memory visited set, queue, and discovered PDFs.
-
-#### Implemented Mitigations
-
-**1. Circuit breaker for 403s (per worker)**
-
-- Track **consecutive 403s** per worker.
-- **Exponential backoff**: e.g. 1–2 in a row → 5–10 s; 3+ → 10–20 s; 5+ → 60 s backoff, then reset.
-- Prevents a “403 → immediate retry → 403” death spiral; workers slow down when blocked and speed up again after success.
-
-**2. Adaptive global throttling (403 rate)**
-
-- Compute a **recent 403 rate** over a sliding window of requests.
-- **Reduce workers** when the rate is high (e.g. >20% → drop to 5; 10–20% → 10; 5–10% → 15) and **increase** when the rate is low (<5%).
-- Lowers pressure when Akamai starts blocking and raises it when the site is permissive.
-
-**3. Adaptive delays**
-
-- **Response-time based**: shorter delays when the server is fast (<2 s), longer when it’s slow or stressed (>5 s), using a small window of recent response times per worker.
-- **403-history based**: if there have been recent 403s (or a high global 403 rate), delays are increased (e.g. 5–20 s) before the next request.
-
-**4. Browser-like behavior**
-
-- **Full set of browser-like headers** in worker sessions: `Accept`, `Accept-Language`, `Accept-Encoding`, `Sec-Fetch-*`, `Upgrade-Insecure-Requests`, etc.
-- **Referer chains**: each request uses the **previous page** as `Referer` to mimic following links.
-- **Homepage warm-up**: visit the homepage before aggressive crawling to establish cookies/session.
-- **Sitemap page as seed**: `https://www.supermicro.com/en/about/sitemap` as an entry point (often less protected than `robots.txt` alone).
-
-**5. Retries and 403 handling**
-
-- **403 removed from the HTTPAdapter retry** `status_forcelist`; 403 is handled **manually** with longer, backoff-style delays instead of quick retries.
-- **Connection-pool / “Max retries exceeded” handling**: on `ConnectionPool` or `Max retries exceeded`, the worker sleeps 2–5 s and continues instead of failing fast.
-
-**6. Connection pool and worker sizing**
-
-- **Smaller connection pools** per worker: `pool_connections=4`, `pool_maxsize=10` to avoid socket exhaustion and “too many open files” (especially on WSL).
-- **Lower default workers** (e.g. 8; overridable with `--workers`); can be reduced to 4–6 if 403s or crashes persist.
-- **Session cleanup**: each worker calls `sess.close()` in a `finally` so connections are released and not leaked.
-
-**7. Resume and crash recovery**
-
-- **`--resume-crawl`**: load `visited_urls.txt`, `pending_urls.txt`, and `discovered_pdfs.txt` from `output/crawl_state/` and continue from the last saved state.
-- **Periodic checkpoints**: write visited, pending queue (capped), and discovered PDFs **every 500 pages** so that after a crash or kill, at most ~500 pages of progress are lost.
-- **Final save** on normal exit and on **SIGTERM / SIGINT / SIGHUP** (Ctrl+C, `kill`, or terminal close where SIGHUP is sent); then a short “State saved. Exiting.” and clean shutdown.
-- **`--resume`** (for downloads): skip PDFs that already exist on disk; used together with `--resume-crawl` for full resume.
-
-**8. Graceful shutdown**
-
-- Signal handlers set a `shutdown_event`; the crawl loop and the download loop check it and break out, run the final state save, and exit. Worker threads are joined (with a bounded wait) so the process does not hang indefinitely.
-
----
-
-### 5) Robust Downloading + Validation
-
-For each unique PDF URL:
-
-- Download via streaming requests with retries and timeouts (session-level retry adapter; 403 and connection-pool cases handled as above).
-- Validate the file with `%PDF` magic bytes so HTML error pages, redirects, or Akamai challenge pages are not stored as PDFs.
-- Save with collision-safe filenames (hash suffix when needed).
-- **`--resume`** and **`--resume-crawl`**: skip files that already exist; on a later run, failed (e.g. 403 or “not a PDF”) URLs are retried.
-- Record metadata: URL, local filename, size, status, category, discovery source, and error (if any).
+# Full sitemap with resume
+python scrape_pdfs.py --output ./output --whole-sitemap --resume-crawl --workers 6
+```
 
 ---
 
 ## Categorization Strategy
 
-### What the Categorizer Does
+PDFs are categorized using **fast keyword rules** based on:
+- URL path (e.g. `/white_paper/`, `/casestudies/`)
+- Filename (e.g. `datasheet`, `manual`, `qrg`)
 
-After download, each PDF is assigned a category using **fast keyword rules** based on:
+Categories: White Papers, Case Studies, Datasheets, Guides/Manuals, Brochures, Reports, Presentations, Briefs, Misc.
 
-- the PDF URL path (e.g. `/white_paper/`, `/casestudies/`, `/sites/default/files/resource/`)
-- the filename (e.g. `datasheet`, `manual`, `qrg`, `brief`, `presentation`)
-
-Categories include: White Papers, Case Studies, Datasheets, Guides / Manuals, Brochures / Marketing, Reports / Benchmarks, Presentations, Briefs, Misc.
-
-### Why Rule-Based Categorization
-
-- **Speed at scale:** O(1) per file, no PDF parsing.
-- **Good signal:** Supermicro’s URL and naming conventions give strong hints.
-- **Reproducible and easy to tweak.**
-
-### Re-running Categorization Without Re-crawling
-
-Use **`--classify-only`** to rebuild categories and reports from the existing `pdf_inventory.csv` (no crawl, no downloads).
+Use `--classify-only` to rebuild categories without re-crawling.
 
 ---
 
 ## Reporting Outputs
 
-- `pdf_inventory.csv` (metadata per URL)
+- `pdf_inventory.csv` / `datasheet_inventory.csv`
 - `downloaded_filenames.txt`
-- `category_counts.csv`
+- `category_counts.csv` / `product_type_counts.csv`
 - `summary.txt`
-- `runtime.txt`
 
-Reports: `output/reports/`  
-PDFs: `output/pdfs/`  
-Crawl state (for resume): `output/crawl_state/` (`visited_urls.txt`, `pending_urls.txt`, `discovered_pdfs.txt`)
+---
+
+## RAG Chatbot Project
+
+The downloaded PDFs can be used to build a RAG chatbot. See `../supermicro-rag/README.md`.
+
+**Quick start:**
+```bash
+# Copy datasheets to RAG project
+cp -n output_datasheets/pdfs/*.pdf ../supermicro-rag/pdfs/
+
+# Or use the helper script
+python copy_pdfs_for_rag.py
+```
+
+---
+
+## Environment & Setup
+
+- Python 3.9+
+- Linux or WSL
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
 
 ---
 
 ## Future Improvements
 
-- **Discovery**: More seeds or subdomain coverage; smarter sitemap prioritization; optional “download-only” mode from an existing URL list.
-- **Categorization**: Content-aware or LLM-assisted classification for “Misc” or low-confidence cases.
-- **Quality**: Explicit redirect handling for PDF endpoints; parallel downloads with adaptive throttling.
-
----
-
-## Environment
-
-- Python 3.9+
-- Linux or WSL (tested on Linux / WSL)
-
-## Setup and Run
-
-```bash
-python3 -m venv venv
-source venv/bin/activate   # or: venv\Scripts\activate on Windows
-pip install -r requirements.txt
-```
-
-**Basic run (resume downloads if re-run):**
-
-```bash
-python3 scrape_pdfs.py --output ./output --resume
-```
-
-**Larger run with full sitemap and resume-after-crash:**
-
-```bash
-python3 scrape_pdfs.py \
-  --output ./output \
-  --whole-sitemap \
-  --resume-crawl \
-  --workers 6
-```
-
-**If you see 403s or crashes:** use `--workers 4` (or lower); run in `tmux`/`screen` for long runs so closing SSH does not kill the process.
+- **Anti-bot**: Integrate `curl_cffi` or `playwright-stealth` for better fingerprint evasion
+- **Discovery**: More seeds, subdomain coverage
+- **Categorization**: Content-aware or LLM-assisted classification
